@@ -19,6 +19,7 @@ module.exports.init=async router=>{
     const engines={};
     for(const variant of Object.keys(manifest.engines)) engines[variant]=await import(pathToFileURL(path.join(__dirname,'engines',variant+'.mjs')).href);
     jobs=createJobs({engines,request:provider.requestLocal,profileRequest:provider.sendProfile,versions:manifest.engines,
+        observedStatus:(owner,id)=>globalThis[Symbol.for('verba.relay-status.v1')]?.status?.(owner,id),
         onLifecycle(event) {
             const labels={accepted:'작업 접수',translation_started:'번역 시작',completed:'번역 완료',skipped:'번역 생략',failed:'작업 실패',cancelled:'작업 취소'};
             console.info(`[Verba Server] ${new Date(event.at).toISOString()} ${event.id.slice(0,8)} ${event.kind} · ${labels[event.stage]} · ${event.elapsedMs}ms`);

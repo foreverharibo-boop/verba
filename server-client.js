@@ -17,7 +17,29 @@ const hasMarker = (data,marker) => JSON.stringify(data).includes(marker);
 // request. Keep messages (including same-named nested fields), model and every
 // other generation option in the identity check, as Relay's binding does.
 const REPLY_METADATA = ['__ttotto_main_request', 'silly_pop', 'silly_pop_ios', 'silly_pop_and'];
-const replyBody = data => { const body={...data};for(const key of REPLY_METADATA)delete body[key];return JSON.stringify(body); };
+// JSON object key order has no semantic meaning; array/message order still does.
+const canonicalJSON = value => JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
+const replyBody = data => { const body={...data};for(const key of REPLY_METADATA)delete body[key];return canonicalJSON(body); };
+const TRANSIENT_HTTP = new Set([408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
+const retryableTransport = error => !error?.status || TRANSIENT_HTTP.has(Number(error.status));
+function retryDelay(error, attempt = 0) {
+    const hint=String(error?.retryAfter ?? '').trim();
+    const hinted=/^\d+(?:\.\d+)?$/.test(hint)?Number(hint)*1000:Date.parse(hint)-Date.now();
+    return Math.min(2147483647,Math.max(Math.min(30000,2000*2**Math.min(attempt,4)),Number.isFinite(hinted)?hinted:0));
+}
+function transportPause(ms, signal) {
+    return new Promise((resolve,reject)=>{
+        if(signal?.aborted){reject(abortError());return;}
+        const done=()=>{signal?.removeEventListener('abort',stop);resolve();};
+        const timer=setTimeout(done,ms);
+        const stop=()=>{clearTimeout(timer);signal?.removeEventListener('abort',stop);reject(abortError());};
+        signal?.addEventListener('abort',stop,{once:true});
+    });
+}
+const PRESENTATION_SETTINGS = ['serverTranslation','profileStats','debugMode','promptSlotsCollapsed',
+    'settingsVisibility','messageLongPressCopyEnabled','previousOutputCompletionAction',
+    'selectionQuickCount','retranslationInstructionHistory'];
 function replyDifference(expected, actual) {
     const known = new Set(['messages','model','type','stream','temperature','top_p','top_k','max_tokens','stop','chat_completion_source']);
     const changed = [...new Set([...Object.keys(expected), ...Object.keys(actual)])]
@@ -126,7 +148,9 @@ export function createServerClient({variant,version,getSettings,getContext,isAct
         let interrupt;
         const interrupted=new Promise((_,reject)=>{interrupt=error=>{reject(error);controller.abort();};});
         const restart=()=>{pendingReads.delete(restart);interrupt(resumedRead());};
-        const resumable=path.startsWith('/jobs/')&&(!init.method||init.method==='GET');
+        // Reconnect an abandoned HTTP exchange, never cancel the server job.
+        const resumable=(path.startsWith('/jobs/')&&(!init.method||init.method==='GET'))
+            || path==='/jobs'&&init.method==='POST' || path==='/capabilities';
         if(resumable)pendingReads.add(restart);
         const onAbort=()=>interrupt(abortError());
         init.signal?.addEventListener('abort',onAbort,{once:true});
@@ -156,7 +180,8 @@ export function createServerClient({variant,version,getSettings,getContext,isAct
     }
     const relayActive=()=>{try{return globalThis.sillyRelayReplies?.apiVersion===1 && localStorage.getItem('silly-relay-enabled-v1')==='true';}catch{return false;}};
     async function check(){
-        const caps=await api('/capabilities');
+        let caps;
+        for(;;){try{caps=await api('/capabilities');break;}catch(error){if(error.code!=='VERBA_SERVER_READ_RESUMED')throw error;}}
         if(caps.protocol!==1||caps.engines?.[variant]?.version!==version)throw Error('확장과 서버 플러그인의 버전이 다릅니다. 서버 플러그인도 업데이트해 주세요.');
         serverVersion=/^\d+\.\d+\.\d+$/.test(caps.version)?caps.version:null;
         relayObserver=caps.relayObserver===true;
@@ -169,7 +194,17 @@ export function createServerClient({variant,version,getSettings,getContext,isAct
         if(ready)return true;
         try{await check();return true;}catch(error){if(error.status===404){onNotice('서버 플러그인이 없어 기존 브라우저 번역을 사용합니다.');return false;}throw error;}
     }
-    const configurationKey=()=>{ const value=getSnapshot(); value.settings={...value.settings,serverTranslation:undefined}; return JSON.stringify(value); };
+    const configurationKey=()=>{
+        const value=getSnapshot();value.settings={...value.settings};
+        for(const key of PRESENTATION_SETTINGS)delete value.settings[key];
+        return canonicalJSON(value);
+    };
+    const configurationMatches=config=>{
+        if(config===fingerprint(configurationKey()))return true;
+        // Keep unchanged jobs submitted by the previous client recoverable.
+        const value=getSnapshot();value.settings={...value.settings,serverTranslation:undefined};
+        return config===fingerprint(JSON.stringify(value));
+    };
     async function snapshot(){
         const value=clean(getSnapshot());
         value.variant=variant;
@@ -244,10 +279,22 @@ export function createServerClient({variant,version,getSettings,getContext,isAct
         // Retain the ID before sending. An interrupted submission never falls back to
         // another translation request. Only the exact same ID/body is retried.
         remember({id:envelope.id,scope:scopeKey(),kind:envelope.kind==='observed-generation'?'generation':envelope.kind,config:fingerprint(configurationKey()),notificationRequested:envelope.notification?.translationEnabled===true,automaticOutput:envelope.kind==='output'&&envelope.options?.automatic===true&&envelope.options?.stage==='output-translation',at:Date.now(),...(getSettings().debugMode===true && envelope.snapshot?.settings ? {submittedBilingualSettings:bilingualSettingsDiagnostic(envelope.snapshot.settings)} : {})});
+        const body=JSON.stringify(envelope);let uncertain=false;
         for(let i=0;;i++){
             if(signal?.aborted){void cancel(envelope.id);throw abortError();}
-            try{return await api('/jobs',{method:'POST',body:JSON.stringify(envelope),signal});}
-            catch(error){if(signal?.aborted){void cancel(envelope.id);throw abortError();}if(error.status){forget(envelope.id);throw error;}if(i===0)onNotice('접수 여부 확인 중입니다. 같은 작업 번호로 재연결합니다.');await pause(2000);}
+            try{
+                if(uncertain){
+                    try{return await status(envelope.id,0,signal);}
+                    catch(error){if(error.status!==404)throw error;}
+                }
+                return await api('/jobs',{method:'POST',body,signal});
+            } catch(error){
+                if(signal?.aborted){void cancel(envelope.id);throw abortError();}
+                if(!retryableTransport(error)){if(!uncertain)forget(envelope.id);throw error;}
+                uncertain=true;
+                if(i===0)onNotice('접수 여부 확인 중입니다. 같은 작업 번호로 재연결합니다.');
+                if(error.code!=='VERBA_SERVER_READ_RESUMED')await transportPause(retryDelay(error,i),signal).catch(error=>{void cancel(envelope.id);throw error;});
+            }
         }
     }
     function observeStatus(id,state) {
@@ -291,7 +338,7 @@ export function createServerClient({variant,version,getSettings,getContext,isAct
         ]);
     }
     async function reconnectStatus(id,signal){
-        let notified=false;
+        let notified=false,attempt=0;
         const stop=()=>void cancel(id);
         signal?.addEventListener('abort',stop,{once:true});
         try{
@@ -303,10 +350,10 @@ export function createServerClient({variant,version,getSettings,getContext,isAct
                     return state;
                 }catch(error){
                     if(signal?.aborted)throw abortError();
-                    if(error.status)throw error;
+                    if(!retryableTransport(error))throw error;
                     if(error.code==='VERBA_SERVER_READ_RESUMED')continue;
                     if(!notified){onNotice('서버 작업 상태를 다시 확인하고 있어요. 같은 작업에 재연결합니다.');notified=true;}
-                    await pause(2000);
+                    await transportPause(retryDelay(error,attempt++),signal);
                 }
             }
         }finally{signal?.removeEventListener('abort',stop);}
@@ -317,7 +364,7 @@ export function createServerClient({variant,version,getSettings,getContext,isAct
             while(true){
                 if(signal?.aborted){void cancel(id);throw abortError();}
                 let state;
-                try{state=await status(id,0,signal);}catch(error){if(signal?.aborted)throw abortError();if(error.status)throw error;if(error.code!=='VERBA_SERVER_READ_RESUMED')await pause(2000);continue;}
+                try{state=await reconnectStatus(id,signal);}catch(error){if(signal?.aborted)throw abortError();throw error;}
                 const serverTiming=(state.events||[]).findLast(event=>event.kind==='output-timing');
                 if(timingOptions && serverTiming) onTiming(serverTiming.record,timingOptions,reused);
                 const record=records.find(r=>r.id===id);
@@ -364,15 +411,25 @@ export function createServerClient({variant,version,getSettings,getContext,isAct
         // results themselves are reusable; a manual output remains a barrier.
         const binding = options.relayTranslation;
         if (options.automatic === true && binding?.variant === variant && /^[a-f0-9]{32}$/.test(binding.id || '')
-            && binding.config === fingerprint(configurationKey()) && !records.some(row=>row.id===binding.id)) {
+            && configurationMatches(binding.config) && !records.some(row=>row.id===binding.id)) {
             remember({id:binding.id,scope:scopeKey(),kind:'generation',config:binding.config,at:Date.now()});
         }
         const recent=[...records].reverse().find(r=>r.scope===scopeKey()&&['generation','used','output'].includes(r.kind));
         for(const record of (recent && (recent.kind!=='output'||recent.automaticOutput&&options.automatic===true) && options.stage!=='output-retranslation' ? [recent] : [])){
-            if(record.cancel || record.config!==fingerprint(configurationKey())){trace('reuse-skipped',{reason:record.cancel?'cancelled':'settings-changed'});continue;}
+            if(record.cancel || !configurationMatches(record.config)){trace('reuse-skipped',{reason:record.cancel?'cancelled':'settings-changed'});continue;}
             let state;
             try{state=await reconnectStatus(record.id,options.signal);}catch(error){if(error.status===404){forget(record.id);continue;}throw error;}
+            // A missed Relay callback can leave a known generation pending even
+            // after ST has rendered its reply. Let server reconciliation settle
+            // that job before considering a new, billable output translation.
+            while(record.kind==='generation' && !state.generationDone){
+                await transportPause(700,options.signal);
+                state=await reconnectStatus(record.id,options.signal);
+            }
             source=options.refreshSource?.() ?? source;
+            if(state.state==='failed' && state.errorCode==='VERBA_RELAY_OBSERVATION_LOST'){
+                trace('reuse-skipped',{reason:'relay-observation-lost'});forget(record.id);continue;
+            }
             if(!state.generationDone||!compatibleCompletedSource(state.source,source)){trace('reuse-skipped',{reason:!state.generationDone?'generation-pending':'source-changed',...describeSourceChange(state.source,source)});continue;}
             if(['failed','cancelled'].includes(state.state))throw Error(state.error);
             onTiming(null,options,true);
@@ -425,7 +482,10 @@ export function createServerClient({variant,version,getSettings,getContext,isAct
         if(!frame?.eligible||![undefined,'normal','regenerate','swipe','continue'].includes(data?.type))return;
         if(!Array.isArray(prompt)||!Array.isArray(data?.messages)){trace('reply-not-bound',{reason:'missing-prompt'});return;}
         const messages=prompt.filter(x=>x&&typeof x==='object');
-        if(!messages.length||messages.length!==data.messages.length||!messages.every((x,i)=>x===data.messages[i])){trace('reply-not-bound',{reason:'different-messages'});return;}
+        if(!messages.length||messages.length!==data.messages.length
+            || !messages.every((x,i)=>x===data.messages[i]) && canonicalJSON(messages)!==canonicalJSON(data.messages)){
+            trace('reply-not-bound',{reason:'different-messages'});return;
+        }
         frame.request=data;
         trace('reply-bound');
         ensureHook();
@@ -439,7 +499,7 @@ export function createServerClient({variant,version,getSettings,getContext,isAct
         try{
             while(true){
                 if(signal?.aborted){void cancel(id);throw abortError();}
-                try{state=await status(id,0,signal);}catch(error){if(signal?.aborted)throw abortError();if(error.status)throw error;if(error.code!=='VERBA_SERVER_READ_RESUMED')await pause(2000);continue;}
+                state=await reconnectStatus(id,signal);
                 if(state.status)break;
                 if(['failed','cancelled'].includes(state.state))throw Error(state.error);
                 await pause(200);
@@ -451,7 +511,7 @@ export function createServerClient({variant,version,getSettings,getContext,isAct
                     while(true){
                         if(signal?.aborted)throw abortError();
                         if(state.cursor!==cursor){
-                            try{state=await status(id,cursor,signal);}catch(error){if(signal?.aborted)throw abortError();if(error.status)throw error;if(error.code!=='VERBA_SERVER_READ_RESUMED')await pause(2000);continue;}
+                            try{state=await status(id,cursor,signal);}catch(error){if(signal?.aborted)throw abortError();if(!retryableTransport(error))throw error;if(error.code!=='VERBA_SERVER_READ_RESUMED')await transportPause(retryDelay(error),signal);continue;}
                         }
                         if(state.next>cursor){
                             const bytes=Uint8Array.from(atob(state.data),c=>c.charCodeAt(0));
@@ -490,8 +550,15 @@ export function createServerClient({variant,version,getSettings,getContext,isAct
             const generationOptions=getGenerationOptions(frame.type);
             if(relayActive()) {
                 if(!relayObserver){onNotice('실리릴레이 서버를 업데이트해야 백그라운드 번역을 연결할 수 있습니다.');return previous.call(this,input,init);}
-                const ticket=newId();
-                await submit({id:ticket,kind:'observed-generation',snapshot:snap,notification,options:clean(generationOptions.options),generation:{prefix:generationOptions.prefix||''}},init.signal);
+                let ticket;
+                for(;;){
+                    ticket=newId();
+                    const reserved=await submit({id:ticket,kind:'observed-generation',snapshot:snap,notification,options:clean(generationOptions.options),generation:{prefix:generationOptions.prefix||''}},init.signal);
+                    // The page may have slept before Relay received the request.
+                    // Renew only an expired, unattached reservation, not a reply.
+                    if(reserved.errorCode!=='VERBA_RELAY_OBSERVATION_LOST')break;
+                    forget(ticket);
+                }
                 trace('automatic-submitted',{kind:'observed-generation'});
                 // Mutate the same final payload object that Relay identifies,
                 // retaining its existing request binding and recovery journal.

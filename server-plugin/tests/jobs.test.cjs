@@ -83,8 +83,8 @@ test('lifecycle timestamps prove translation completes before any browser status
   const job=jobs.start('PRIVATE OWNER',{id,kind,snapshot,generation:{path:'/api/backends/chat-completions/generate',payload:{}}},{});
   if(kind==='observed-generation'){clock=2000;jobs.observed('PRIVATE OWNER',id,response);}
   await job.done;
-  assert.deepEqual(events.map(e=>e.stage),['accepted','translation_started','completed']);
-  assert.deepEqual(events.map(e=>e.at),[1000,2000,3000]);
+  assert.deepEqual(events.map(e=>e.stage),['accepted',kind==='generation'?'generation-started':'relay-wait-started','generation-received','translation_started','completed']);
+  assert.deepEqual(events.map(e=>e.at),[1000,1000,2000,2000,3000]);
   assert.equal(events.at(-1).elapsedMs,2000);assert.doesNotMatch(JSON.stringify(events),/PRIVATE/);
   clock=9000;assert.equal(jobs.status(job).state,'completed');assert.equal(events.at(-1).at,3000);
  }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-const {createServerClient}=await import(process.env.VERBA_CLIENT_TEST_PATH || '../../server-client.js');
+const {createServerClient,errorEvidence}=await import(process.env.VERBA_CLIENT_TEST_PATH || '../../server-client.js');
 import {createJobs} from '../jobs.cjs';
 
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
@@ -8,7 +8,7 @@ const settle=async()=>{for(let i=0;i<20;i++)await tick();};
 const options={automatic:true,stage:'output-translation'};
 function fixture(t,{variant='verba',mode='',relay=false}={}) {
     const events={},handlers={},storage=new Map(),accepted=[],posts=[],notices=[];
-    let translations=0,generations=0,reads=0,release;
+    let translations=0,generations=0,reads=0,release,diagnosticsHanging=false,runtimeOverride=null;
     const body=Buffer.from(JSON.stringify({choices:[{message:{content:'Hello'}}]}));
     const jobs=createJobs({observedStatus:()=>mode==='orphan-relay'?{state:'missing'}:null,observationGrace:0,engines:{[variant]:{createEngine:()=>({shouldTranslate:()=>true,output:async()=>{
         translations++;return{translation:'안녕',sourceMap:[]};
@@ -22,7 +22,8 @@ function fixture(t,{variant='verba',mode='',relay=false}={}) {
     globalThis.document={hidden:false,addEventListener:(n,f)=>events[n]=f};
     if(relay){globalThis.sillyRelayReplies={apiVersion:1};storage.set('silly-relay-enabled-v1','true');}
     globalThis.fetch=async(url,init={})=>{
-        if(url.endsWith('/capabilities'))return Response.json({protocol:1,relayObserver:true,engines:{[variant]:{version:'fixture'}}});
+        if(diagnosticsHanging&&init.method!=='POST')return new Promise(()=>{});
+        if(url.endsWith('/capabilities'))return Response.json({...jobs.runtime(),...runtimeOverride,protocol:1,relayObserver:true,engines:{[variant]:{version:'fixture'}}});
         if(url.endsWith('/jobs')){
             posts.push(init.body);const envelope=JSON.parse(init.body);
             if(mode==='reject-first'&&posts.length===1)return Response.json({error:'gateway'},{status:503});
@@ -53,7 +54,7 @@ function fixture(t,{variant='verba',mode='',relay=false}={}) {
     const client=createServerClient({variant,version:'fixture',getSettings:()=>settings,getContext:()=>context,isActive:()=>true,
         getSnapshot:()=>({settings:{...settings}}),getGenerationOptions:()=>({options:{}}),onNotice:s=>notices.push(s)});
     client.install();
-    return{client,settings,events,handlers,jobs,accepted,posts,notices,storage,release:()=>release?.(),stats:()=>({translations,generations,reads})};
+    return{client,settings,events,handlers,jobs,accepted,posts,notices,storage,setDiagnosticsHanging:v=>diagnosticsHanging=v,setRuntime:v=>runtimeOverride=v,release:()=>release?.(),stats:()=>({translations,generations,reads})};
 }
 
 for(const variant of ['verba','verba-deep'])for(const relay of [false,true])test(`${variant}: cloned messages and reordered keys retain admission (relay=${relay})`,async t=>{
@@ -175,4 +176,68 @@ test('a Relay cancellation remains cancelled, never a recoverable orphan',async(
         jobs.reconcileObserved();await job.done;
         assert.equal(job.state,'cancelled');assert.equal(job.errorCode,null);
     }finally{jobs.stopAll();}
+});
+
+
+test('successful background work exports server timings before UI consumption and export is read-only',async t=>{
+    const f=fixture(t);f.settings.debugMode=true;
+    const messages=[{role:'user',content:'PRIVATE PROMPT'}];f.handlers.start('normal',{});f.handlers.data({prompt:messages});
+    const payload={messages,type:'normal'};f.handlers.settings(payload);
+    await fetch('/api/backends/chat-completions/generate',{method:'POST',body:JSON.stringify(payload)});await settle();
+    const before=f.stats();await f.client.refreshDiagnostics();
+    const d=f.client.diagnostics(),job=d.jobs[0];
+    assert.equal(job.state,'completed');assert.ok(job.server.stageTimes.accepted);assert.ok(job.server.stageTimes['generation-received']);
+    assert.ok(job.server.stageTimes.translation_started);assert.ok(job.server.stageTimes.completed);
+    assert.equal(d.capabilities.detailedDiagnostics,true);assert.equal(f.stats().translations,before.translations);assert.equal(f.stats().generations,before.generations);
+    assert.equal(f.posts.length,1);assert.equal(d.findings[0].reason,'server-completed');
+    assert.doesNotMatch(JSON.stringify(d),/PRIVATE PROMPT|안녕/);
+});
+
+test('admission skip and binding failures remain visible without any server submission',async t=>{
+    const f=fixture(t);f.settings.debugMode=true;const messages=[{role:'user',content:'SECRET'}];
+    const payload={messages,type:'normal'};
+    await fetch('/api/backends/chat-completions/generate',{method:'POST',body:JSON.stringify(payload)});
+    f.handlers.start('normal',{});f.handlers.settings(payload);
+    f.handlers.data({prompt:messages});f.handlers.settings(payload);f.settings.autoOutput=false;
+    await fetch('/api/backends/chat-completions/generate',{method:'POST',body:JSON.stringify(payload)});
+    const d=f.client.diagnostics();
+    assert.ok(d.events.some(e=>e.reason==='no-bound-request'));assert.ok(d.events.some(e=>e.reason==='missing-prompt'));
+    assert.ok(d.events.some(e=>e.reason==='auto-output-disabled'));assert.equal(f.posts.length,0);
+    assert.doesNotMatch(JSON.stringify(d),/SECRET/);
+});
+
+test('profile capture failure has a safe cause and slot rather than just preparation failed',async t=>{
+    const f=fixture(t);f.settings.debugMode=true;f.settings.translationEngine='profile';f.settings.profileId='PRIVATE PROFILE';
+    const messages=[{role:'user',content:'Hello'}];f.handlers.start('normal',{});f.handlers.data({prompt:messages});
+    const payload={messages,type:'normal'};f.handlers.settings(payload);
+    await fetch('/api/backends/chat-completions/generate',{method:'POST',body:JSON.stringify(payload)});
+    const d=f.client.diagnostics();assert.ok(d.events.some(e=>e.event==='profile-capture-failed'&&e.slot===1));
+    assert.ok(d.events.some(e=>e.event==='automatic-prepare-failed'&&e.error.code==='VERBA_CAPTURE_UNSUPPORTED'));
+    assert.equal(f.posts.length,0);assert.doesNotMatch(JSON.stringify(d),/PRIVATE PROFILE/);
+});
+
+test('diagnostic-only timeout settles even if fetch ignores abort, without cancelling work',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});const f=fixture(t);f.settings.debugMode=true;
+    await f.client.output('Hello',options,()=>assert.fail());f.setDiagnosticsHanging(true);
+    const pending=f.client.refreshDiagnostics();await settle();t.mock.timers.tick(5000);await settle();await pending;
+    assert.ok(f.client.diagnostics().events.some(e=>e.event==='diagnostic-read-timeout'));
+    assert.equal(f.accepted[0].controller.signal.aborted,false);assert.equal(f.posts.length,1);assert.equal(f.stats().translations,1);
+});
+
+test('diagnostics detect server restart, tolerate old servers, and disclose ring overflow',async t=>{
+    const f=fixture(t);f.settings.debugMode=true;await f.client.check();
+    f.setRuntime({bootId:'11111111-1111-1111-1111-111111111111'});await f.client.refreshDiagnostics();
+    assert.ok(f.client.diagnostics().events.some(e=>e.event==='server-restarted'));
+    f.setRuntime({diagnosticsVersion:undefined,bootId:undefined});await f.client.refreshDiagnostics();
+    assert.equal(f.client.diagnostics().capabilities.detailedDiagnostics,false);
+    for(let i=0;i<600;i++)f.events.pageshow();
+    const d=f.client.diagnostics();assert.equal(d.events.length,500);assert.ok(d.retention.dropped>0);
+});
+
+test('error evidence retains useful network causes without arbitrary secrets or stack text',()=>{
+    const error=Object.assign(Error('Bearer SECRET https://user:pass@proxy/key'),{code:'sk-SECRET',cause:Object.assign(Error('PRIVATE PROMPT'),{code:'ECONNRESET'})});
+    const safe=errorEvidence(error);assert.equal(safe.category,'network');assert.equal(safe.code,'ECONNRESET');
+    assert.doesNotMatch(JSON.stringify(safe),/SECRET|PRIVATE|user:pass|proxy/);
+    assert.equal(errorEvidence({status:403}).category,'authentication-or-permission');
+    assert.equal(errorEvidence({status:429,code:'VERBA_ACTIVE_LIMIT'}).category,'active-job-limit');
 });

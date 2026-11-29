@@ -5,7 +5,7 @@ import { exportDebugText } from './debug-export.js';
 import { secondTranslationEnabled, requestSecondTranslation, firstTranslationDraftSnapshot, readFirstTranslationDraft, firstTranslationDraftText } from './second-translation.js?v=0.6.145';
 import { sourceMapSummary, createSourceViewDiagnostics } from './source-map-diagnostics.js';
 import { createCharacterTranslationReference } from './character-translation-reference.js';
-import { createDisplayStateTrace } from './display-state-trace.js';
+import { createDisplayStateTrace } from './display-state-trace.js?v=0.6.151';
 import { enforceMadKoreanOnly } from './mad-output.js';
 import { bilingualSettingsDiagnostic, outputBinding } from './bilingual-diagnostics.js';
 import { POST_REVIEW_CHECKS, normalizePostReview, postReviewSettingsMarkup, reviewOutputOnce } from './post-review.js';
@@ -16,10 +16,10 @@ import { escapeCodeTranslation } from './code-content.js';
 import { deepseekKoreanEnabled, deepseekKoreanPrompt } from './deepseek-korean.js';
 import { buildBilingualVerdictPrompt, bilingualPromptsNeedingVerdict, resolveBilingualIntent } from './bilingual-intent.js';
 import { reconcileCompletedResult, compatibleCompletedSource, hasVerifiedSceneReport } from './server-result-compat.js?v=2';
-import { createServerClient } from './server-client.js?v=0.6.150';
-import { createAutomaticOutputLifecycle } from './automatic-output.js?v=0.6.61';
+import { createServerClient } from './server-client.js?v=0.6.151';
+import { createAutomaticOutputLifecycle } from './automatic-output.js?v=0.6.151';
 import { createSourceChangeTracer } from './source-change-tracer.js?v=0.6.66';
-import { createBrowserExecutionDiagnostics } from './browser-execution-diagnostics.js?v=0.6.66';
+import { createBrowserExecutionDiagnostics } from './browser-execution-diagnostics.js?v=0.6.151';
 import { reviewEnglishLeftovers } from './english-review.js';
 import { nameLockEntryMarkup, bindNameLockEntry } from './name-lock-entry.js';
 import { createNoticeUI, createNoticePreview } from './notice-ui.js';
@@ -82,7 +82,7 @@ import {
 } from './core.js';
 
 const EXTENSION_KEY = 'verba';
-const EXTENSION_VERSION = '0.6.150';
+const EXTENSION_VERSION = '0.6.151';
 // Browser and server must use the same isolated translation prompt pipeline.
 const SERVER_ENGINE_VERSION = '0.6.149';
 const DEVELOPER_ACCESS_CODE = '130918';
@@ -1146,9 +1146,10 @@ function finishProtectedRecovery(diagnostic, status, started, attempts, remainin
 function recentDiagnosticEvents(snapshot, maxEvents = 20) {
     return {
         ...snapshot,
+        exportTruncation:{events:Math.max(0,(snapshot?.events?.length||0)-maxEvents),jobs:Math.max(0,(snapshot?.jobs?.length||0)-32),latestJobs:Math.max(0,(snapshot?.latestJobs?.length||0)-32)},
         events: Array.isArray(snapshot?.events) ? snapshot.events.slice(-maxEvents) : [],
-        ...(Array.isArray(snapshot?.jobs) ? { jobs: snapshot.jobs.slice(-6) } : {}),
-        ...(Array.isArray(snapshot?.latestJobs) ? { latestJobs: snapshot.latestJobs.slice(-6) } : {}),
+        ...(Array.isArray(snapshot?.jobs) ? { jobs: snapshot.jobs.slice(-32) } : {}),
+        ...(Array.isArray(snapshot?.latestJobs) ? { latestJobs: snapshot.latestJobs.slice(-32) } : {}),
     };
 }
 
@@ -1204,8 +1205,8 @@ function createDebugDiagnostic(stage = 'unknown', error = null, displayMessage =
             sourceViewRequested: Boolean(sourceViewRequested(latest.message, currentRecord(latest.message, latest.id))),
             mounted: Boolean(document.querySelector(`.mes[mesid="${latest.id}"] .mes_text`)),
         } : null,
-        automaticOutput: recentDiagnosticEvents(automaticOutputLifecycle.diagnostics(), 22),
-        browserExecution: recentDiagnosticEvents(executionTrace.diagnostics(), 24),
+        automaticOutput: recentDiagnosticEvents(automaticOutputLifecycle.diagnostics(), 256),
+        browserExecution: recentDiagnosticEvents(executionTrace.diagnostics(), 256),
         serverTranslation: verbaServer.diagnostics(latest ? {source, translation:currentRecord(latest.message,latest.id)?.translation, relayJobKey:latest.message.extra?.silly_relay_translation?.id, messageId:latest.id, swipeId:currentSwipeId(latest.message)} : null),
         ...(settings.debugMode === true ? {currentBilingualSettings:bilingualSettingsDiagnostic(settings)} : {}),
         outputComparison: settings.debugMode && latest
@@ -1238,7 +1239,7 @@ function createDebugDiagnostic(stage = 'unknown', error = null, displayMessage =
 
 function debugDiagnosticText(diagnostic) {
     if (!diagnostic) return '';
-    return `베르바 오류 진단\n${JSON.stringify(diagnostic, null, 2)}`;
+    return `베르바 번역 진단 (성공·지연·실패)\n${JSON.stringify(diagnostic, null, 2)}`;
 }
 
 async function copyDebugDiagnostic(diagnostic = lastDebugDiagnostic, { fileOnly = false } = {}) {
@@ -12067,7 +12068,7 @@ function injectSettingsPanel() {
                             <input type="checkbox" id="verba-debug-mode" ${settings.debugMode ? 'checked' : ''}>
                             <span>디버그 모드</span>
                         </label>
-                        <div class="verba-help">오류가 없어도 로그 복사로 현재 번역 대기·재시도 상태와 백그라운드 전환 기록을 확인할 수 있어요. 마지막 오류·응답 형식·보호 표식 복구 1건도 함께 기록합니다. 복구에 성공해도 원인과 결과를 복사할 수 있어요. 2차 번역을 사용하면 원문·1차 초안·2차 요청/응답·2차 결과도 로그에 포함돼요. 브라우저 기록은 끄거나 새로고침하면 지워지며, 서버 작업 기록은 로그 저장 시 다시 읽어올 수 있어요. 공유 전에 확인해 주세요. 서버 터미널 로그는 제외합니다.</div>
+                        <div class="verba-help">오류가 없어도 로그 복사로 현재 번역 대기·재시도 상태와 백그라운드 전환 기록을 확인할 수 있어요. 마지막 오류·응답 형식·보호 표식 복구 1건도 함께 기록합니다. 복구에 성공해도 원인과 결과를 복사할 수 있어요. 2차 번역을 사용하면 원문·1차 초안·2차 요청/응답·2차 결과도 로그에 포함돼요. 브라우저 기록은 끄거나 새로고침하면 지워지며, 서버 작업 기록은 로그 저장 시 다시 읽어올 수 있어요. 공유 전에 확인해 주세요. 서버 플러그인도 업데이트하면 서버 접수·답변 수신·번역 시작/완료 시각, API 요청별 시간·프로필·오류 분류, 릴레이 상태와 재연결 기록을 함께 볼 수 있어요. 문제를 재현하기 전에 디버그를 켜고, 성공하더라도 바로 로그를 저장해 주세요. 서버 상세 기록은 작업당 최대 256개, 브라우저 서버 연결 기록은 최대 500개이며 오래된 기록이 빠진 개수도 표시합니다. 서버 재시작 시 서버 메모리 기록은 사라집니다. 운영체제·프록시 로그는 별도예요.</div>
                         <label class="verba-check-row">
                             <input type="checkbox" id="verba-debug-full-source" ${sourceChangeTracer.diagnostics().fullTextEnabled ? 'checked' : ''} ${settings.debugMode ? '' : 'disabled'}>
                             <span>원문 변경 전·후 전체 기록 (선택)</span>

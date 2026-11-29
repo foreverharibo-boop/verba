@@ -4,17 +4,17 @@ export function createAutomaticOutputLifecycle({ getChat, signature, now = Date.
     let chat = null;
     let generation = null;
     const completed = new Map();
-    const history = [];
+    const history = [];let droppedEvents=0;
     const assistant = message => message && !message.is_user && !message.is_system;
     function trace(event, id = null) {
         history.push({ event, messageId: id, at: now(), visibility: visibility() });
-        if (history.length > 60) history.shift();
+        if (history.length > 256){history.shift();droppedEvents++;}
     }
     function reset() {
         chat = getChat();
         generation = null;
         completed.clear();
-        history.length = 0;
+        history.length = 0;droppedEvents=0;
     }
     function sync() { if (chat !== getChat()) reset(); }
     function complete(id, reason = 'message-received') {
@@ -77,7 +77,7 @@ export function createAutomaticOutputLifecycle({ getChat, signature, now = Date.
         diagnostics() {
             sync();
             return {
-                generating: generation !== null,
+                generating: generation !== null,retention:{eventLimit:256,droppedEvents},
                 events: history.map(row => ({ ...row })),
                 jobs: [...completed.entries()].map(([id, row]) => ({
                     messageId: id, receivedAt: row.receivedAt, startedAt: row.startedAt,

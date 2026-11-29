@@ -9,7 +9,7 @@ const fingerprint = value => {
     return { present:true, length:value.length, hash:(hash>>>0).toString(36) };
 };
 export function createDisplayStateTrace({ enabled=()=>false, now=()=>Date.now() }={}) {
-    let previous = new Map(), events = [];
+    let previous = new Map(), events = [], droppedEvents=0;
     return {
         observe(messageId, message, record, phase, active, sourceViewRequested) {
             if (!enabled() || !message || !Number.isInteger(messageId) || messageId < 0) return;
@@ -22,13 +22,13 @@ export function createDisplayStateTrace({ enabled=()=>false, now=()=>Date.now() 
             if (!prior || JSON.stringify(prior.state) !== JSON.stringify(state) || String(phase).startsWith('apply-')) {
                 events.push({ messageId, at, phase:PHASES.has(phase)?phase:'other',
                     previousObservedAt:prior?.at ?? null, before:prior?.state ?? null, after:state });
-                events = events.slice(-24);
+                if(events.length>128){events.shift();droppedEvents++;}
             }
             previous.delete(messageId); previous.set(messageId,{at,state});
             while(previous.size>16) previous.delete(previous.keys().next().value);
         },
-        diagnostics() { return { enabled:enabled(), events:enabled()?structuredClone(events):[],
+        diagnostics() { return { enabled:enabled(),retention:{eventLimit:128,droppedEvents}, events:enabled()?structuredClone(events):[],
             limitation:'Checkpoint observations of display_text versus saved translation, not rendered DOM. Change happened between observations; phase does not identify the writer. Hashes are non-cryptographic.' }; },
-        reset() { previous.clear(); events=[]; },
+        reset() { previous.clear(); events=[];droppedEvents=0; },
     };
 }

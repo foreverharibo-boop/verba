@@ -1,8 +1,8 @@
 // Read-only browser execution timeline for foreground translation diagnostics.
 // Visibility != freeze. Freeze events prove event delivery, but an unobserved
 // JavaScript timer gap merely suggests background throttling or suspension.
-const MAX_EVENTS = 42;
-const MAX_JOBS = 8;
+const MAX_EVENTS = 256;
+const MAX_JOBS = 32;
 const HEARTBEAT_MS = 2500;
 const DELAY_THRESHOLD_MS = 10000;
 const META_FIELDS = new Set([
@@ -26,7 +26,7 @@ export function createBrowserExecutionDiagnostics({
     schedule=(fn,ms)=>setInterval(fn,ms),
     unschedule=id=>clearInterval(id),
 }={}) {
-    const events=[],jobs=new Map();
+    const events=[],jobs=new Map();let droppedEvents=0;
     let hiddenAt=null,freezeObserved=false,freezeAt=null,lastHeartbeat=null,timer=null;
     let lastHiddenWindow=null,delayedTimerCount=0,freezeEventCount=0;
     const active=()=>enabled()===true;
@@ -35,7 +35,7 @@ export function createBrowserExecutionDiagnostics({
         if(!active())return;
         const row={event,at:now(),messageId:Number.isInteger(messageId)?messageId:null,
             visibility:visible(),...safeMeta(metadata)};
-        events.push(row);if(events.length>MAX_EVENTS)events.shift();
+        events.push(row);if(events.length>MAX_EVENTS){events.shift();droppedEvents++;}
         if(row.messageId!==null){
             const prior=jobs.get(row.messageId)||{messageId:row.messageId};
             const state={...prior,lastStage:event,lastAt:row.at,visibility:row.visibility};
@@ -88,7 +88,7 @@ export function createBrowserExecutionDiagnostics({
         push('diagnostics-started');
     }
     function clear({dropTimer=false}={}){
-        events.length=0;jobs.clear();
+        events.length=0;jobs.clear();droppedEvents=0;
         hiddenAt=null;freezeObserved=false;freezeAt=null;lastHeartbeat=now();
         lastHiddenWindow=null;delayedTimerCount=0;freezeEventCount=0;
         if(dropTimer){if(timer!==null)unschedule(timer);timer=null;lastHeartbeat=null;}
@@ -96,7 +96,7 @@ export function createBrowserExecutionDiagnostics({
     function diagnostics(){
         const suspended=lastHiddenWindow?.freezeEventObserved||false;
         return {
-            enabled:active(),
+            enabled:active(),retention:{eventLimit:MAX_EVENTS,droppedEvents},
             assessment:suspended?'freeze-event-seen'
                 :delayedTimerCount?'javascript-timer-delay-observed'
                 :lastHiddenWindow?'background-excursion-seen-no-freeze-proof'

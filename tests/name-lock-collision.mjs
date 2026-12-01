@@ -8,7 +8,7 @@ const matchStart = index.indexOf('const NAME_MATCH_SENTENCE_WORDS');
 const matchEnd = index.indexOf('function previousAssistantMessages', matchStart);
 assert.ok(matchStart >= 0 && matchEnd > matchStart);
 const matchHelpers = Function(
-    'normalizedCharacterNameLocks',
+    'effectiveNameLocks',
     'escapeRegularExpression',
     'selectionSourceRows',
     `${index.slice(matchStart, matchEnd)}\nreturn { selectionNameMatchContext, resolveSelectionSourceNameLocally };`,

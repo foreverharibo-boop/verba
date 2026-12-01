@@ -6,7 +6,7 @@ import { segmentSource, assembleTranslation } from '../core.js';
 const index = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
 const prefix = index.includes("prefix: 'verba-deep'") ? 'verba-deep' : 'verba';
 const matchBlock = index.slice(index.indexOf('const NAME_MATCH_SENTENCE_WORDS'), index.indexOf('function previousAssistantMessages'));
-const matchName = Function('normalizedCharacterNameLocks', 'escapeRegularExpression', 'selectionSourceRows', matchBlock + '\nreturn resolveSelectionSourceNameLocally;')(
+const matchName = Function('effectiveNameLocks', 'escapeRegularExpression', 'selectionSourceRows', matchBlock + '\nreturn resolveSelectionSourceNameLocally;')(
     () => [], value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), () => [],
 );
 for (const [source, selected, expected] of [

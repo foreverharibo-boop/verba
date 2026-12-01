@@ -61,7 +61,7 @@ const env = {
     outputBinding,
     planBilingualDialogueVerdicts: async () => {},
     verbaServer: { hasPendingGeneration: () => false },
-    settings: {}, normalizedCharacterNameLocks: () => [], segmentSource,
+    settings: {}, effectiveNameLocks: () => [], segmentSource,
     minimalOutputEnabled: () => minimal,
     translateMinimalOutput: async prepared => prepared,
     requestSegments: () => {}, buildSourceMap: () => [], reviewFinalOutput: () => {}, reviewFinalBilingual: () => {},

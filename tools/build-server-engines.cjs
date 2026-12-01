@@ -15,6 +15,7 @@ const overrides = {
     rememberFirstTranslationDraft: "function rememberFirstTranslationDraft(record) { report({ kind: 'first-translation-draft', record }); }",
     settings: 'const settings = structuredClone(snapshot.settings);',
     liveContext: 'function liveContext() { return { ...snapshot.context, ConnectionManagerRequestService: { sendRequest: transport } }; }',
+    effectiveNameLocks: 'function effectiveNameLocks() { return snapshot.nameLocks || []; }',
     normalizedCharacterNameLocks: 'function normalizedCharacterNameLocks() { return snapshot.nameLocks || []; }',
     currentCharacterReference: 'function currentCharacterReference() { return { character: snapshot.character || {} }; }',
     profileList: 'function profileList() { return Object.keys(snapshot.profiles || {}).map(id => ({ id, name: id })); }',

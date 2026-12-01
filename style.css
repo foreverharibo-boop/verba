@@ -395,7 +395,7 @@
 .verba-name-lock-manager-content {
     display: grid;
     gap: 8px;
-    padding: 14px 9px 9px;
+    padding: 9px;
     border-top: 1px solid color-mix(in srgb, var(--verba-border) 45%, transparent);
 }
 
@@ -3040,7 +3040,7 @@
 
 #verba-settings .verba-name-lock-manager-content {
     gap: 5px;
-    padding: 14px 6px 6px;
+    padding: 6px;
 }
 
 #verba-settings .verba-name-lock-manager-content > .verba-help:first-child {

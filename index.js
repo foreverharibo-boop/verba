@@ -21,7 +21,8 @@ import { createAutomaticOutputLifecycle } from './automatic-output.js?v=0.6.151'
 import { createSourceChangeTracer } from './source-change-tracer.js?v=0.6.66';
 import { createBrowserExecutionDiagnostics } from './browser-execution-diagnostics.js?v=0.6.151';
 import { reviewEnglishLeftovers } from './english-review.js';
-import { nameLockEntryMarkup, bindNameLockEntry } from './name-lock-entry.js';
+import { nameLockEntryMarkup, bindNameLockEntry } from './name-lock-entry.js?v=global-names-1';
+import { mergeNameLocks, upsertGlobalNameLock } from './global-name-locks.js';
 import { createNoticeUI, createNoticePreview } from './notice-ui.js';
 import { normalizedServerRetryLimit, serverRetryBackoffMs, googleRetryHintSeconds } from './retry-policy.js';
 import { previousUserSource, appendPreviousUserContext } from './previous-user-context.js';
@@ -82,7 +83,7 @@ import {
 } from './core.js';
 
 const EXTENSION_KEY = 'verba';
-const EXTENSION_VERSION = '0.6.151';
+const EXTENSION_VERSION = '0.6.152';
 // Browser and server must use the same isolated translation prompt pipeline.
 const SERVER_ENGINE_VERSION = '0.6.149';
 const DEVELOPER_ACCESS_CODE = '130918';
@@ -457,6 +458,7 @@ const DEFAULT_SETTINGS = {
     showSelectionSource: true,
     showSelectionLock: true,
     showSelectionBundle: true,
+    globalNameLocks: [],
     globalPrompt: '',
     globalPromptEnabled: true,
     allDialoguePrompt: '',
@@ -501,6 +503,7 @@ extension_settings[EXTENSION_KEY] = Object.assign(
     extension_settings[EXTENSION_KEY] || {},
 );
 const settings = extension_settings[EXTENSION_KEY];
+settings.globalNameLocks = mergeNameLocks(settings.globalNameLocks);
 settings.autoOutput = settings.autoOutput !== false;
 settings.aiPostReview = normalizePostReview(settings.aiPostReview);
 // Retired local register-shift monitor: discard its obsolete saved flag.
@@ -943,7 +946,7 @@ const verbaServer = createServerClient({
     isActive: () => isTranslationExtensionActive(EXTENSION_KEY),
     getSnapshot: () => ({
         settings: { ...settings, profileStats: undefined },
-        nameLocks: normalizedCharacterNameLocks(),
+        nameLocks: effectiveNameLocks(),
         translationReference: characterTranslationReference.read(),
         character: { name: currentCharacterReference()?.character?.name || liveContext().name2 || '', gender: detectCharacterGender(currentCharacterReference()?.character) },
         context: { name1: liveContext().name1, name2: liveContext().name2 },
@@ -2756,6 +2759,21 @@ function normalizedCharacterNameLocks(character = currentCharacterReference()?.c
         result.push({ source, target });
     }
     return result;
+}
+
+function effectiveNameLocks(character = currentCharacterReference()?.character) {
+    return mergeNameLocks(settings.globalNameLocks, normalizedCharacterNameLocks(character));
+}
+
+async function saveGlobalNameLock(source, target) {
+    settings.globalNameLocks = upsertGlobalNameLock(settings.globalNameLocks, source, target);
+    saveSettings();
+}
+
+async function deleteGlobalNameLock(source) {
+    settings.globalNameLocks = mergeNameLocks(settings.globalNameLocks)
+        .filter(row => row.source.toLocaleLowerCase() !== String(source).trim().toLocaleLowerCase());
+    saveSettings();
 }
 
 async function writeCharacterNameLocks(reference, rows) {
@@ -5128,7 +5146,7 @@ async function translateOutputText(source, options = {}) {
     /* SERVER_DISPATCH_BEGIN */
     if (!options.browserLocal && (settings.serverTranslation === true || verbaServer.hasPendingGeneration())) { return verbaServer.output(source, options, (currentSource = source) => translateOutputText(currentSource, { ...options, browserLocal: true })); }
     /* SERVER_DISPATCH_END */
-    const characterNameLocks = normalizedCharacterNameLocks();
+    const characterNameLocks = effectiveNameLocks();
     const segmentationOptions = {
         translateTaggedContent: settings.translateTaggedContent !== false,
         speakerIdentity: options.speakerIdentity || {},
@@ -5356,7 +5374,7 @@ function inputIdentitySpellingContext() {
 
     // Existing Verba name locks are E→K. For input K→E, reuse only
     // unambiguous Hangul→Latin pairs in reverse.
-    const exactNamePairs = normalizedCharacterNameLocks(reference?.character)
+    const exactNamePairs = effectiveNameLocks(reference?.character)
         .filter(row => /[\uac00-\ud7a3]/u.test(row.target) && /[A-Za-z]/u.test(row.source))
         .map(row => ({
             korean: String(row.target).trim(),
@@ -5432,7 +5450,7 @@ function outputSpeakerIdentity(message) {
         characterName: String(message?.name || context.name2 || '').trim(),
         characterGender: detectCharacterGender(character),
         userName: String(context.name1 || '').trim(),
-    }, normalizedCharacterNameLocks(character)), translationReference: characterTranslationReference.read() };
+    }, effectiveNameLocks(character)), translationReference: characterTranslationReference.read() };
 }
 
 function currentTranslationRecoveryScope() {
@@ -7354,7 +7372,7 @@ function orderedSourceNameCandidates(source) {
     const text = String(source || '');
     const candidates = [];
     const seenRanges = new Set();
-    for (const lock of normalizedCharacterNameLocks()) {
+    for (const lock of effectiveNameLocks()) {
         const pattern = new RegExp(escapeRegularExpression(lock.source), 'giu');
         for (const match of text.matchAll(pattern)) {
             const key = `${match.index}:${match[0].length}`;
@@ -9596,7 +9614,7 @@ async function lockSelectionName(snapshot) {
 
         clearProgress(toast);
         toast = null;
-        const previousTarget = normalizedCharacterNameLocks()
+        const previousTarget = effectiveNameLocks()
             .find(row => row.source.toLocaleLowerCase() === sourceName.toLocaleLowerCase())?.target || '';
         const canUseAiHistory = settings.translationEngine !== 'google-free' && Boolean(settings.profileId);
         const choice = await requestNameLockTarget(sourceName, currentName, { canUseAiHistory });
@@ -10632,9 +10650,10 @@ function renderNameLockManager() {
     const content = document.querySelector('#verba-name-lock-manager-content');
     if (!content) return;
 
-    const groups = allCharacterNameLockGroups();
+    const groups = [{ isGlobal: true, characterName: '전역 이름', rows: mergeNameLocks(settings.globalNameLocks) }, ...allCharacterNameLockGroups()];
     const entryReference = currentCharacterReference();
     content.innerHTML = `
+        ${nameLockEntryMarkup('verba', null, escapeHtml, { scope: 'global' })}
         ${nameLockEntryMarkup('verba', entryReference, escapeHtml)}
         <div class="verba-help">모든 캐릭터 카드에 저장된 베르바 이름을 불러옵니다. 일반 단어나 문장은 표시하지 않아요.</div>
         <div class="verba-name-lock-list">
@@ -10642,8 +10661,9 @@ function renderNameLockManager() {
                 <section class="verba-name-lock-group" data-group-index="${groupIndex}">
                     <header class="verba-name-lock-group-header">
                         <b>${escapeHtml(group.characterName)}</b>
-                        <small>카드 ${group.reference.characterId + 1} · ${group.rows.length}개</small>
+                        <small>카드 ${group.isGlobal ? '전체' : group.reference.characterId + 1} · ${group.rows.length}개</small>
                     </header>
+                    ${!group.rows.length ? '<div class="verba-help">등록된 전역 이름이 없어요.</div>' : ''}
                     ${group.rows.map((row, rowIndex) => `
                         <div class="verba-name-lock-row" data-row-index="${rowIndex}">
                             <div class="verba-name-lock-pair">
@@ -10658,7 +10678,12 @@ function renderNameLockManager() {
                         </div>`).join('')}
                 </section>`).join('') : '<div class="verba-name-lock-empty">아직 어떤 캐릭터에도 고정한 이름이 없어요.</div>'}
         </div>
-        <div class="verba-help">새 이름은 위에서 직접 입력하거나 번역문에서 선택한 뒤 ‘이름으로 고정’으로 등록할 수 있어요. 현재 열린 캐릭터의 표기를 수정하면 현재 채팅의 기존 저장 번역도 함께 변경되며, 다른 캐릭터의 저장값은 카드에서만 수정됩니다.</div>`;
+        <div class="verba-help">전역 이름의 등록·수정·삭제는 다음 번역부터 적용합니다. 새 이름은 위에서 직접 입력하거나 번역문에서 선택한 뒤 ‘이름으로 고정’으로 등록할 수 있어요. 현재 열린 캐릭터의 표기를 수정하면 현재 채팅의 기존 저장 번역도 함께 변경되며, 다른 캐릭터의 저장값은 카드에서만 수정됩니다.</div>`;
+
+    bindNameLockEntry({
+        content, prefix: 'verba', scope: 'global', save: saveGlobalNameLock,
+        refresh: renderNameLockManager, notify, reportError,
+    });
 
     bindNameLockEntry({
         content, prefix: 'verba', reference: entryReference,
@@ -10681,9 +10706,10 @@ function renderNameLockManager() {
                 saveButton.disabled = true;
                 deleteButton.disabled = true;
                 try {
-                    await saveCharacterNameLock(row.source, targetName, group.reference);
+                    if (group.isGlobal) await saveGlobalNameLock(row.source, targetName);
+                    else await saveCharacterNameLock(row.source, targetName, group.reference);
                     const activeReference = currentCharacterReference();
-                    const isCurrentCharacter = activeReference?.character === group.reference.character;
+                    const isCurrentCharacter = !group.isGlobal && activeReference?.character === group.reference.character;
                     const historyResult = isCurrentCharacter && targetName !== row.target
                         ? replaceNameAcrossChatTranslations(row.source, [row.target], targetName)
                         : { changedRecords: 0 };
@@ -10710,7 +10736,8 @@ function renderNameLockManager() {
                 saveButton.disabled = true;
                 deleteButton.disabled = true;
                 try {
-                    await deleteCharacterNameLock(row.source, group.reference);
+                    if (group.isGlobal) await deleteGlobalNameLock(row.source);
+                    else await deleteCharacterNameLock(row.source, group.reference);
                     renderNameLockManager();
                     notify(`${group.characterName} · ${row.source}의 이름 고정을 삭제했어요.`, 'success');
                 } catch (error) {
@@ -11560,7 +11587,7 @@ function injectSettingsPanel() {
                 </details>
 
                 <details id="verba-name-lock-manager" class="verba-name-lock-manager">
-                    <summary>이름 고정 관리 <small>캐릭터별 저장</small></summary>
+                    <summary>이름 고정 관리 <small>전역 · 캐릭터별 저장</small></summary>
                     <div id="verba-name-lock-manager-content" class="verba-name-lock-manager-content"></div>
                 </details>
 

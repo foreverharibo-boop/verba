@@ -350,3 +350,54 @@ test('fallback rendering applies user-input rules to input originals, retaining 
         assert.equal(args[3], is_user);
     }
 });
+
+for (const altered of ['  I  want to go home.  ', 'I\twant\nto go\r\nhome.', 'I\u00a0want to go home.']) {
+    test(`whitespace-only send processing keeps exact typed original: ${JSON.stringify(altered)}`, () => {
+        const chat = [], pending = createPendingInputOriginal();
+        pending.stage(chat, source, translation);
+        chat.push({ is_user: true, mes: altered });
+        assert.equal(pending.attach(chat, 0), true);
+        assert.equal(chat[0].extra[INPUT_ORIGINAL_KEY].source, source);
+        assert.equal(chat[0].mes, altered, 'matching must never rewrite prompt text');
+        assert.equal(chat[0].extra.display_text, `${altered}\n\n---\n\n${source}`);
+    });
+    test(`whitespace-only changes after saving retain and refresh display: ${JSON.stringify(altered)}`, () => {
+        const message = { is_user: true, mes: translation };
+        saveInputOriginal(message, source, translation);
+        message.mes = altered;
+        syncInputOriginalDisplay(message, true);
+        assert.equal(message.extra.display_text, `${altered}\n\n---\n\n${source}`);
+        assert.equal(hasInputOriginalDisplay(message), true);
+        assert.equal(message.extra[INPUT_ORIGINAL_KEY].source, source);
+        assert.equal(message.mes, altered);
+        assert.equal(syncInputOriginalDisplay(message, true), false);
+    });
+}
+
+test('a retranslation chain retains its first source across whitespace normalization', () => {
+    const pending = createPendingInputOriginal(), chat = [];
+    pending.stage(chat, source, 'Hello,  담은.');
+    pending.stage(chat, 'Hello, 담은.', 'Hello, Dameun.');
+    chat.push({ is_user: true, mes: 'Hello, Dameun.' });
+    assert.equal(pending.attach(chat, 0), true);
+    assert.equal(chat[0].extra[INPUT_ORIGINAL_KEY].source, source);
+    chat[0].mes = 'Hi, Dameun.';
+    assert.equal(saveInputOriginal(chat[0], 'Hello,  Dameun.', 'Hi, Dameun.'), true);
+    assert.equal(chat[0].extra[INPUT_ORIGINAL_KEY].source, source);
+});
+
+test('word, punctuation and word-boundary changes still invalidate the original association', () => {
+    for (const different of ['I do not want to go home.', 'Iwant to go home.', 'I want to go home!', 'i want to go home.']) {
+        const pending = createPendingInputOriginal(), chat = [];
+        pending.stage(chat, source, translation);
+        chat.push({ is_user: true, mes: different });
+        assert.equal(pending.attach(chat, 0), false, different);
+        const message = { is_user: true, mes: translation };
+        saveInputOriginal(message, source, translation);
+        message.mes = different;
+        syncInputOriginalDisplay(message, true);
+        assert.equal(message.extra.display_text, undefined, different);
+        assert.equal(hasInputOriginalDisplay(message), false);
+        assert.equal(message.extra[INPUT_ORIGINAL_KEY].source, source);
+    }
+});

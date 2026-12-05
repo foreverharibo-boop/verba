@@ -2,6 +2,14 @@
 // mes remains the English prompt. display_text is the native display-only field.
 export const INPUT_ORIGINAL_KEY = 'verba_input_original';
 
+// Compare transport/formatting whitespace only. Never normalize the saved
+// original or the prompt itself, or remove spaces between distinct words.
+function sameInputTranslation(left, right) {
+    if (typeof left !== 'string' || typeof right !== 'string'
+        || !left.trim() || !right.trim()) return false;
+    return left.replace(/\s+/gu, ' ').trim() === right.replace(/\s+/gu, ' ').trim();
+}
+
 export function saveInputOriginal(message, source, translation) {
     if (!message?.is_user || typeof source !== 'string' || !source.trim()
         || typeof translation !== 'string' || !translation.trim()
@@ -10,7 +18,7 @@ export function saveInputOriginal(message, source, translation) {
     const previous = message.extra[INPUT_ORIGINAL_KEY];
     // A translation of our last translation still belongs to the first input.
     // A genuinely edited/new source starts a new record instead.
-    if (previous?.translation === source && typeof previous.source === 'string'
+    if (sameInputTranslation(previous?.translation, source) && typeof previous.source === 'string'
         && previous.source.trim()) source = previous.source;
     syncInputOriginalDisplay(message, false);
     message.extra[INPUT_ORIGINAL_KEY] = { source, translation };
@@ -24,7 +32,7 @@ export function createPendingInputOriginal() {
         reset() { pending = null; },
         stage(chat, source, translation) {
             if (pending?.chat === chat && pending.index === chat.length
-                && pending.translation === source) source = pending.source;
+                && sameInputTranslation(pending.translation, source)) source = pending.source;
             pending = { chat, index: chat.length, source, translation };
         },
         attach(chat, id) {
@@ -32,7 +40,7 @@ export function createPendingInputOriginal() {
             pending = null;
             if (!candidate || candidate.chat !== chat || candidate.index !== id) return false;
             const message = chat?.[id];
-            if (String(message?.mes ?? '').trim() !== candidate.translation.trim()) return false;
+            if (!sameInputTranslation(message?.mes, candidate.translation)) return false;
             return saveInputOriginal(message, candidate.source, message.mes);
         },
     };
@@ -43,7 +51,7 @@ export function hasInputOriginalDisplay(message) {
     const record = message?.extra?.[INPUT_ORIGINAL_KEY];
     return Boolean(message?.is_user && record
         && typeof record.source === 'string' && record.source.trim()
-        && record.translation === message.mes
+        && sameInputTranslation(record.translation, message.mes)
         && typeof record.displayText === 'string'
         && message.extra.display_text === record.displayText);
 }
@@ -55,7 +63,7 @@ export function syncInputOriginalDisplay(message, enabled) {
     if (!message?.is_user || !record || typeof record !== 'object') return false;
     const owned = typeof record.displayText === 'string' ? record.displayText : null;
     const valid = typeof record.source === 'string' && record.source.trim()
-        && typeof record.translation === 'string' && record.translation === message.mes;
+        && sameInputTranslation(record.translation, message.mes);
     let changed = false;
     if (!enabled || !valid) {
         // Restore the normal English view only while we still own this field.

@@ -1,4 +1,4 @@
-import { createPendingInputOriginal, saveInputOriginal, syncInputOriginalDisplay, hasInputOriginalDisplay } from './input-original.js?v=4';
+import { createPendingInputOriginal, saveInputOriginal, syncInputOriginalDisplay, hasInputOriginalDisplay } from './input-original.js?v=5';
 import { normalizedTranslationMaxTokens } from './output-tokens.js';
 import { createSecondTranslationAttempt } from './second-translation-diagnostics.js';
 import { exportDebugText } from './debug-export.js';
@@ -83,7 +83,7 @@ import {
 } from './core.js';
 
 const EXTENSION_KEY = 'verba';
-const EXTENSION_VERSION = '0.6.153';
+const EXTENSION_VERSION = '0.6.154';
 // Browser and server must use the same isolated translation prompt pipeline.
 const SERVER_ENGINE_VERSION = '0.6.149';
 const DEVELOPER_ACCESS_CODE = '130918';

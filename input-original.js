@@ -7,6 +7,11 @@ export function saveInputOriginal(message, source, translation) {
         || typeof translation !== 'string' || !translation.trim()
         || message.mes !== translation) return false;
     message.extra ??= {};
+    const previous = message.extra[INPUT_ORIGINAL_KEY];
+    // A translation of our last translation still belongs to the first input.
+    // A genuinely edited/new source starts a new record instead.
+    if (previous?.translation === source && typeof previous.source === 'string'
+        && previous.source.trim()) source = previous.source;
     syncInputOriginalDisplay(message, false);
     message.extra[INPUT_ORIGINAL_KEY] = { source, translation };
     syncInputOriginalDisplay(message, true);
@@ -18,6 +23,8 @@ export function createPendingInputOriginal() {
     return {
         reset() { pending = null; },
         stage(chat, source, translation) {
+            if (pending?.chat === chat && pending.index === chat.length
+                && pending.translation === source) source = pending.source;
             pending = { chat, index: chat.length, source, translation };
         },
         attach(chat, id) {
@@ -29,6 +36,16 @@ export function createPendingInputOriginal() {
             return saveInputOriginal(message, candidate.source, message.mes);
         },
     };
+}
+
+/** Whether the saved original currently owns the native display field. */
+export function hasInputOriginalDisplay(message) {
+    const record = message?.extra?.[INPUT_ORIGINAL_KEY];
+    return Boolean(message?.is_user && record
+        && typeof record.source === 'string' && record.source.trim()
+        && record.translation === message.mes
+        && typeof record.displayText === 'string'
+        && message.extra.display_text === record.displayText);
 }
 
 /** Synchronize the native saved display field; never change prompt text. */
@@ -74,3 +91,4 @@ export function syncInputOriginalDisplay(message, enabled) {
     }
     return changed;
 }
+

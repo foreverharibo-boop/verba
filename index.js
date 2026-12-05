@@ -1,4 +1,4 @@
-import { createPendingInputOriginal, saveInputOriginal, syncInputOriginalDisplay } from './input-original.js?v=3';
+import { createPendingInputOriginal, saveInputOriginal, syncInputOriginalDisplay, hasInputOriginalDisplay } from './input-original.js?v=4';
 import { normalizedTranslationMaxTokens } from './output-tokens.js';
 import { createSecondTranslationAttempt } from './second-translation-diagnostics.js';
 import { exportDebugText } from './debug-export.js';
@@ -83,7 +83,7 @@ import {
 } from './core.js';
 
 const EXTENSION_KEY = 'verba';
-const EXTENSION_VERSION = '0.6.152';
+const EXTENSION_VERSION = '0.6.153';
 // Browser and server must use the same isolated translation prompt pipeline.
 const SERVER_ENGINE_VERSION = '0.6.149';
 const DEVELOPER_ACCESS_CODE = '130918';
@@ -5731,7 +5731,7 @@ function renderVerbaDisplayFallback(messageId, message, mounted = null) {
             displayText,
             String(message?.name || ''),
             false,
-            false,
+            Boolean(message?.is_user),
             id,
             {},
             false,
@@ -8176,8 +8176,8 @@ async function translateInputAndSend(textarea, sendButton, source) {
             return;
         }
         setTextareaValue(textarea, translated);
-        pendingInputOriginal.reset();
         if (settings.showInputOriginal) pendingInputOriginal.stage(inputChat, source, translated);
+        else pendingInputOriginal.reset();
         bypassSendClick = true;
         sendButton.click();
     } catch (error) {
@@ -8228,8 +8228,8 @@ async function translateInputBeforeGeneration(type, _options, dryRun) {
             return;
         }
         setTextareaValue(textarea, translated);
-        pendingInputOriginal.reset();
         if (settings.showInputOriginal) pendingInputOriginal.stage(inputChat, source, translated);
+        else pendingInputOriginal.reset();
     } catch (error) {
         if (!isAbort(error)) {
             console.error('[베르바] 생성 전 인풋 번역 실패', error);
@@ -8248,6 +8248,8 @@ async function translateSentInputMessage(payload) {
     const id = normalizedMessageId(payload);
     const context = liveContext();
     if (pendingInputOriginal.attach(context.chat, id)) {
+        // Some senders mount the message before emitting MESSAGE_SENT.
+        updateMessageBlock(id, context.chat[id]);
         scheduleChatSave(context.chat);
         return; // Already translated before sending; preserve the first source.
     }
@@ -10225,8 +10227,11 @@ function syncInputOriginalChat() {
     const context = liveContext();
     let changed = false;
     for (const [id, message] of (context.chat || []).entries()) {
-        if (!syncInputOriginalDisplay(message, Boolean(settings.showInputOriginal))) continue;
-        changed = true;
+        const displayChanged = syncInputOriginalDisplay(message, Boolean(settings.showInputOriginal));
+        if (displayChanged) changed = true;
+        // Chat loading can redraw mes while the saved display field is intact.
+        // Re-render owned originals even when no stored data needs changing.
+        if (!displayChanged && !hasInputOriginalDisplay(message)) continue;
         const element = document.querySelector(`.mes[mesid="${id}"]`);
         if (element && !element.querySelector('.edit_textarea')) updateMessageBlock(id, message);
     }
@@ -13913,6 +13918,16 @@ function restoreTranslationAfterMessageUpdate(payload) {
         const context = liveContext();
         const message = context.chat?.[id];
         if (!message) return;
+        if (message.is_user) {
+            const changed = syncInputOriginalDisplay(message, Boolean(settings.showInputOriginal));
+            const element = document.querySelector(`.mes[mesid="${id}"]`);
+            if ((changed || hasInputOriginalDisplay(message))
+                && element && !element.querySelector('.edit_textarea')) {
+                updateMessageBlock(id, message);
+            }
+            if (changed) scheduleChatSave(context.chat);
+            return;
+        }
 
         const source = messageSource(message);
         const sourceHash = hashText(source);
@@ -14199,4 +14214,5 @@ if (document.readyState === 'loading') {
 } else {
     setTimeout(initialize, 0);
 }
+
 

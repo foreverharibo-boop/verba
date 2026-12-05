@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { INPUT_ORIGINAL_KEY, createPendingInputOriginal, saveInputOriginal, syncInputOriginalDisplay } from '../input-original.js';
+import { INPUT_ORIGINAL_KEY, createPendingInputOriginal, saveInputOriginal, syncInputOriginalDisplay, hasInputOriginalDisplay } from '../input-original.js';
 
 const index = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
 const source = '  나는 집에 가고 싶어.\n<img src=x onerror=alert(1)> {{user}}  ';
@@ -185,7 +185,7 @@ test('opening or toggling a chat migrates offscreen originals, redraws mounted m
     let saves=0, active=true;
     const redraw=[];
     const context={chat};
-    const env={settings:{showInputOriginal:true},EXTENSION_KEY:'verba',syncInputOriginalDisplay,
+    const env={settings:{showInputOriginal:true},EXTENSION_KEY:'verba',syncInputOriginalDisplay,hasInputOriginalDisplay,
         isTranslationExtensionActive:()=>active,liveContext:()=>context,
         document:{querySelector:selector=>selector.includes('"0"')?{querySelector:()=>null}:null},
         updateMessageBlock:id=>redraw.push(id),scheduleChatSave:reference=>{assert.equal(reference,chat);saves++;}};
@@ -203,4 +203,150 @@ test('opening or toggling a chat migrates offscreen originals, redraws mounted m
     active=false;env.settings.showInputOriginal=true;env.syncInputOriginalChat();assert.equal(saves,2);
     assert.ok(index.includes('function restoreSavedTranslationsAfterChatOpen() {\n    if (!isTranslationExtensionActive(EXTENSION_KEY)) return;\n    syncInputOriginalChat();'));
     assert.ok(!index.includes('renderInputOriginal('),'no duplicate DOM-only original renderer');
+});
+
+for (const secondTranslation of ['Hello, 담은.', 'Hello, Dameun.']) {
+    test(`button → generation → sent retains typed source after retranslation: ${secondTranslation}`, async () => {
+        const f = fixture();
+        let requests = 0;
+        f.env.translateInputText = async () => ++requests === 1 ? 'Hello, 담은.' : secondTranslation;
+        await f.env.translateInputAndSend(f.textarea, { click() {} }, source);
+        await f.env.translateInputBeforeGeneration('normal', {}, false);
+        f.context.chat.push({ is_user: true, mes: f.textarea.value });
+        await f.env.translateSentInputMessage(0);
+        const message = f.context.chat[0];
+        assert.equal(requests, 2, 'keep the existing retranslation path');
+        assert.equal(message.extra[INPUT_ORIGINAL_KEY].source, source);
+        assert.equal(message.extra.display_text, `${secondTranslation}\n\n---\n\n${source}`);
+        assert.equal(message.mes, secondTranslation);
+    });
+}
+
+test('a further sent-message translation preserves the saved first source', async () => {
+    const f = fixture();
+    let requests = 0;
+    f.env.translateInputText = async () => ++requests === 1 ? 'Hello, 담은.' : 'Hello, Dameun.';
+    await f.env.translateInputAndSend(f.textarea, { click: () => {
+        f.context.chat.push({ is_user: true, mes: f.textarea.value });
+    } }, source);
+    await f.env.translateSentInputMessage(0);
+    await f.env.translateSentInputMessage(0);
+    assert.equal(requests, 2);
+    assert.equal(f.context.chat[0].extra[INPUT_ORIGINAL_KEY].source, source);
+    assert.equal(f.context.chat[0].extra.display_text, `Hello, Dameun.\n\n---\n\n${source}`);
+});
+
+test('chat reopen redraws a saved original even when the saved display field is already correct', () => {
+    const message = { is_user: true, mes: translation };
+    saveInputOriginal(message, source, translation);
+    const context = { chat: [JSON.parse(JSON.stringify(message))] };
+    let visible = translation, saves = 0, editing = false;
+    const env = { settings: { showInputOriginal: true }, EXTENSION_KEY: 'verba', syncInputOriginalDisplay, hasInputOriginalDisplay,
+        isTranslationExtensionActive: () => true, liveContext: () => context,
+        document: { querySelector: () => ({ querySelector: () => editing ? {} : null }) },
+        updateMessageBlock: (_id, current) => { visible = current.extra.display_text ?? current.mes; },
+        scheduleChatSave: () => saves++,
+    };
+    vm.createContext(env);
+    const start = index.indexOf('function syncInputOriginalChat() {');
+    const end = index.indexOf('function refreshTranslationClasses()', start);
+    vm.runInContext(index.slice(start, end), env);
+    env.syncInputOriginalChat();
+    assert.equal(visible, `${translation}\n\n---\n\n${source}`);
+    assert.equal(saves, 0, 'redrawing does not require another save');
+    visible = 'open editor'; editing = true;
+    env.syncInputOriginalChat(); assert.equal(visible, 'open editor');
+});
+
+test('canceling a user-message edit restores its original without requesting translation', () => {
+    const message = { is_user: true, mes: translation };
+    saveInputOriginal(message, source, translation);
+    let visible = translation, saves = 0;
+    const env = { settings: { showInputOriginal: true }, EXTENSION_KEY: 'verba', STATE_KEY: 'verba',
+        syncInputOriginalDisplay, hasInputOriginalDisplay, normalizedMessageId: Number, isTranslationExtensionActive: () => true,
+        liveContext: () => ({ chat: [message] }), setTimeout: fn => fn(),
+        messageSource: m => m.mes, hashText: x => x, currentSwipeId: () => null, currentSwipeExtra: () => null,
+        document: { querySelector: () => ({ querySelector: () => null }) },
+        updateMessageBlock: (_id, current) => { visible = current.extra.display_text ?? current.mes; },
+        scheduleChatSave: () => saves++,
+    };
+    vm.createContext(env);
+    const start = index.indexOf('function restoreTranslationAfterMessageUpdate(payload) {');
+    const end = index.indexOf('\n\n/**', start);
+    vm.runInContext(index.slice(start, end), env);
+    env.restoreTranslationAfterMessageUpdate(0);
+    assert.equal(visible, `${translation}\n\n---\n\n${source}`);
+    assert.equal(saves, 0);
+});
+
+test('attaching an original refreshes a message already mounted by the sender', async () => {
+    const f = fixture();
+    let visible;
+    f.env.updateMessageBlock = (_id, message) => { visible = message.extra.display_text; };
+    await f.env.translateInputAndSend(f.textarea, { click() {
+        f.context.chat.push({ is_user: true, mes: f.textarea.value });
+        visible = f.textarea.value;
+    } }, source);
+    await f.env.translateSentInputMessage(0);
+    assert.equal(visible, `${translation}\n\n---\n\n${source}`);
+});
+
+test('an edited draft begins a new original, while reset cancels an old retranslation chain', () => {
+    const pending = createPendingInputOriginal(), chat = [];
+    pending.stage(chat, source, 'Hello, 담은.');
+    pending.stage(chat, '새로 쓴 문장', 'A new sentence.');
+    chat.push({ is_user: true, mes: 'A new sentence.' });
+    assert.equal(pending.attach(chat, 0), true);
+    assert.equal(chat[0].extra[INPUT_ORIGINAL_KEY].source, '새로 쓴 문장');
+    pending.stage(chat, source, 'Hello, 담은.');
+    pending.reset();
+    pending.stage(chat, 'Hello, 담은.', 'Hello, Dameun.');
+    chat.push({ is_user: true, mes: 'Hello, Dameun.' });
+    assert.equal(pending.attach(chat, 1), true);
+    assert.equal(chat[1].extra[INPUT_ORIGINAL_KEY].source, 'Hello, 담은.');
+});
+
+test('message updates respect disabled display, foreign display, open editor, and actual edits', () => {
+    for (const mode of ['disabled', 'foreign', 'editing', 'edited', 'inactive']) {
+        const message = { is_user: true, mes: translation };
+        saveInputOriginal(message, source, translation);
+        if (mode === 'foreign') message.extra.display_text = 'Another extension';
+        if (mode === 'edited') message.mes = 'Manually edited English';
+        let renders = 0, saves = 0;
+        const env = { settings: { showInputOriginal: mode !== 'disabled' }, EXTENSION_KEY: 'verba',
+            syncInputOriginalDisplay, hasInputOriginalDisplay, normalizedMessageId: Number,
+            isTranslationExtensionActive: () => mode !== 'inactive', liveContext: () => ({ chat: [message] }),
+            setTimeout: fn => fn(), document: { querySelector: () => ({ querySelector: () => mode === 'editing' ? {} : null }) },
+            updateMessageBlock: () => renders++, scheduleChatSave: () => saves++,
+        };
+        vm.createContext(env);
+        const start = index.indexOf('function restoreTranslationAfterMessageUpdate(payload) {');
+        vm.runInContext(index.slice(start, index.indexOf('\n\n/**', start)), env);
+        env.restoreTranslationAfterMessageUpdate(0);
+        assert.equal(message.extra[INPUT_ORIGINAL_KEY].source, source, mode);
+        assert.equal(renders, ['disabled', 'foreign', 'edited'].includes(mode) ? 1 : 0, mode);
+        if (['disabled', 'edited'].includes(mode)) assert.equal(message.extra.display_text, undefined, mode);
+        if (mode === 'foreign') assert.equal(message.extra.display_text, 'Another extension');
+        if (mode === 'inactive' || mode === 'editing') assert.equal(saves, 0);
+    }
+});
+
+test('fallback rendering applies user-input rules to input originals, retaining assistant formatting', () => {
+    const name = index.includes('function renderVerbaDeepDisplayFallback(')
+        ? 'renderVerbaDeepDisplayFallback' : 'renderVerbaDisplayFallback';
+    const start = index.indexOf(`function ${name}(`);
+    const end = index.indexOf('function updateMessageBlock(', start);
+    const textElement = { innerHTML: '', classList: { remove() {}, add() {} } };
+    const element = { querySelector: () => textElement, classList: { remove() {}, add() {} } };
+    let args;
+    const env = { messageFormatting: (...values) => { args = values; return values[0]; },
+        setTimeout() {}, refreshTranslationClasses() {}, console };
+    vm.createContext(env); vm.runInContext(index.slice(start, end), env);
+    for (const is_user of [true, false]) {
+        const message = { is_user, is_system: false, mes: translation, extra: { display_text: 'Saved display' } };
+        assert.equal(env[name](0, message, element), true);
+        assert.equal(args[0], 'Saved display');
+        assert.equal(args[2], false);
+        assert.equal(args[3], is_user);
+    }
 });

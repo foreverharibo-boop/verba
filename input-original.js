@@ -28,20 +28,50 @@ export function saveInputOriginal(message, source, translation) {
 
 export function createPendingInputOriginal() {
     let pending = null;
+    let sending = null;
     return {
-        reset() { pending = null; },
+        reset() { pending = null; sending = null; },
+        input(chat, value, { isTrusted = false, isInternal = false } = {}) {
+            if (isInternal) return;
+            // Editing the next draft must not erase an input already consumed
+            // by Generate and waiting for its MESSAGE_SENT callback.
+            if (isTrusted) { pending = null; return; }
+            if (!pending || pending.chat !== chat) return;
+            if (value === '' && pending.index === chat.length) {
+                if (sending) return;
+                sending = pending;
+                pending = null;
+            } else if (!sameInputTranslation(value, pending.translation)) {
+                pending = null;
+            }
+        },
         stage(chat, source, translation) {
             if (pending?.chat === chat && pending.index === chat.length
                 && sameInputTranslation(pending.translation, source)) source = pending.source;
             pending = { chat, index: chat.length, source, translation };
         },
+        finish(chat) {
+            // A generation can fail after consuming the draft, before it
+            // inserts a message. Never carry that send into a later generation.
+            const candidate = sending;
+            sending = null;
+            if (!candidate || candidate.chat !== chat) return -1;
+            const message = chat?.[candidate.index];
+            return saveInputOriginal(message, candidate.source, message?.mes) ? candidate.index : -1;
+        },
         attach(chat, id) {
-            const candidate = pending;
-            pending = null;
+            const consumed = sending !== null;
+            const candidate = consumed ? sending : pending;
+            if (consumed) sending = null;
+            else pending = null;
             if (!candidate || candidate.chat !== chat || candidate.index !== id) return false;
             const message = chat?.[id];
-            if (!sameInputTranslation(message?.mes, candidate.translation)) return false;
-            return saveInputOriginal(message, candidate.source, message.mes);
+            // Native Generate consumed this exact draft before input regex,
+            // macros and attachments transformed it. Bind to that same chat
+            // and insertion index; do not guess from postprocessed wording.
+            // Custom senders without that handoff still require a text match.
+            if (!consumed && !sameInputTranslation(message?.mes, candidate.translation)) return false;
+            return saveInputOriginal(message, candidate.source, message?.mes);
         },
     };
 }
@@ -88,7 +118,9 @@ export function syncInputOriginalDisplay(message, enabled) {
     }
     // Markdown, rather than already rendered HTML, lets SillyTavern and other
     // readers apply their own normal formatting, regex and sanitization.
-    const displayText = `${message.mes}\n\n---\n\n${record.source}`;
+    const displayText = sameInputTranslation(message.mes, record.source)
+        ? message.mes
+        : `${message.mes}\n\n---\n\n${record.source}`;
     if (current !== displayText) {
         extra.display_text = displayText;
         changed = true;

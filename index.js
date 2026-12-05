@@ -1,4 +1,4 @@
-import { createPendingInputOriginal, saveInputOriginal, syncInputOriginalDisplay, hasInputOriginalDisplay } from './input-original.js?v=5';
+import { createPendingInputOriginal, saveInputOriginal, syncInputOriginalDisplay, hasInputOriginalDisplay } from './input-original.js?v=6';
 import { normalizedTranslationMaxTokens } from './output-tokens.js';
 import { createSecondTranslationAttempt } from './second-translation-diagnostics.js';
 import { exportDebugText } from './debug-export.js';
@@ -83,7 +83,7 @@ import {
 } from './core.js';
 
 const EXTENSION_KEY = 'verba';
-const EXTENSION_VERSION = '0.6.154';
+const EXTENSION_VERSION = '0.6.155';
 // Browser and server must use the same isolated translation prompt pipeline.
 const SERVER_ENGINE_VERSION = '0.6.149';
 const DEVELOPER_ACCESS_CODE = '130918';
@@ -8243,14 +8243,19 @@ async function translateInputBeforeGeneration(type, _options, dryRun) {
     }
 }
 
+function attachPendingInputOriginal(context, id) {
+    if (!pendingInputOriginal.attach(context.chat, id)) return false;
+    // Some senders mount the message before emitting MESSAGE_SENT.
+    updateMessageBlock(id, context.chat[id]);
+    scheduleChatSave(context.chat);
+    return true;
+}
+
 async function translateSentInputMessage(payload) {
     if (!isTranslationExtensionActive(EXTENSION_KEY)) return;
     const id = normalizedMessageId(payload);
     const context = liveContext();
-    if (pendingInputOriginal.attach(context.chat, id)) {
-        // Some senders mount the message before emitting MESSAGE_SENT.
-        updateMessageBlock(id, context.chat[id]);
-        scheduleChatSave(context.chat);
+    if (attachPendingInputOriginal(context, id)) {
         return; // Already translated before sending; preserve the first source.
     }
     if (!settings.autoInput) return;
@@ -8265,7 +8270,7 @@ async function translateSentInputMessage(payload) {
     const work = (async () => {
         try {
             const translated = await translateInputText(source, { signal: controller.signal });
-            if (!isTranslationExtensionActive(EXTENSION_KEY)) return;
+            if (controller.signal.aborted || !isTranslationExtensionActive(EXTENSION_KEY)) return;
             if (liveContext().chat !== context.chat || context.chat?.[id] !== message || message.mes !== source) return;
             message.mes = translated;
             if (settings.showInputOriginal) saveInputOriginal(message, source, translated);
@@ -8297,7 +8302,12 @@ async function translateSentInputMessage(payload) {
 
 function setupAutoInput() {
     document.addEventListener('input', event => {
-        if (event.isTrusted && event.target?.matches?.('#send_textarea')) pendingInputOriginal.reset();
+        if (!event.target?.matches?.('#send_textarea')) return;
+        pendingInputOriginal.input(liveContext().chat, String(event.target.value ?? ''), {
+            isTrusted: event.isTrusted,
+            isInternal: event.target.dataset?.verbaInternalUpdate === 'true'
+                || event.target.dataset?.verbaDeepInternalUpdate === 'true',
+        });
     }, true);
     document.addEventListener('click', event => {
         const sendButton = event.target?.closest?.('#send_but');
@@ -14059,11 +14069,27 @@ function setupEvents() {
         source.on(types.CHARACTER_MESSAGE_RENDERED, payload => handleCompletedAssistantMessage(payload));
     }
     if (types.GENERATION_STOPPED) source.on(types.GENERATION_STOPPED, () => {
+        // The native sender may already have inserted the user's message but
+        // still be awaiting saveChat before it emits MESSAGE_SENT.
+        if (isTranslationExtensionActive(EXTENSION_KEY)) {
+            const current = liveContext();
+            attachPendingInputOriginal(current, (current.chat?.length ?? 0) - 1);
+        }
         pendingInputOriginal.reset();
         automaticOutputLifecycle.stop();
     });
     if (types.MESSAGE_SWIPED) source.on(types.MESSAGE_SWIPED, handleSwipe);
-    if (types.GENERATION_ENDED) source.on(types.GENERATION_ENDED, handleGenerationEnded);
+    if (types.GENERATION_ENDED) source.on(types.GENERATION_ENDED, () => {
+        if (isTranslationExtensionActive(EXTENSION_KEY)) {
+            const current = liveContext();
+            const id = pendingInputOriginal.finish(current.chat);
+            if (id >= 0) {
+                updateMessageBlock(id, current.chat[id]);
+                scheduleChatSave(current.chat);
+            }
+        }
+        handleGenerationEnded();
+    });
     if (types.CHAT_CHANGED) {
         source.on(types.CHAT_CHANGED, () => {
             pendingInputOriginal.reset();
